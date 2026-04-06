@@ -1,0 +1,407 @@
+# =============================================================================
+# Anomalous HTTP User-Agent Detection
+# MITRE ATT&CK: T1071.001 - Application Layer Protocol: Web Protocols
+# Author: Dale Elfes
+# Date: 2026-04-06
+# Version: 1.1
+# License: MIT
+#
+# Description:
+#   Behavioral detection ruleset for anomalous HTTP user-agent strings and
+#   C2 communication patterns. Rules are written to be durable across malware
+#   families without reliance on specific IOCs. IOC-based detections belong
+#   in a threat intelligence overlay, not base policy.
+#
+# Detection Philosophy:
+#   - Allowlist known-good browser and OS combinations
+#   - Alert on extinct, spoofed, or automation tooling user agents
+#   - Detect behavioral C2 patterns independent of specific IOC references
+#   - Tier alerts by risk score to prioritize analyst response
+#
+# Coverage:
+#   - Extinct browser/OS combinations (IE, XP, Vista, Win7/8)
+#   - Automation and scripting tool user agents
+#   - PowerShell outbound HTTP
+#   - Regular interval beaconing (C2 cadence)
+#   - Base64-encoded POST body exfiltration/beaconing
+#   - Direct-to-IP HTTP connections bypassing DNS
+#
+# Allowlisted Agents (not alerted):
+#   - Chrome, Edge, Firefox, Vivaldi on Windows 10/11 and Linux
+#   - Windows Update / Microsoft Update agents
+#   - ProtonVPN client
+#   - OPNsense and ntopng infrastructure agents
+#   - Common Linux package managers (apt, yum, dnf, pacman, zypper)
+#
+# MITRE ATT&CK Mapping:
+#   Tactic:    Command and Control (TA0011)
+#   Technique: T1071.001 - Application Layer Protocol: Web Protocols
+#
+# SID Range: 9000001 - 9000014 (local rules range)
+#
+# Changelog:
+#   v1.0 2026-04-06  Initial release
+#   v1.1 2026-04-06  Removed IOC-specific WAVESHAPER.V2 rule (SID 9000003)
+#                    Added empty UA detection (SID 9000011)
+#                    Added Base64 POST body detection (SID 9000013)
+#                    Added direct-to-IP detection (SID 9000014)
+#                    Renumbered SIDs accordingly
+# =============================================================================
+
+
+# -----------------------------------------------------------------------------
+# TIER 1 - CRITICAL (risk_score 95-100)
+# Extinct or weaponized user agents
+# These should never appear in legitimate modern traffic
+# Treat any alert from this tier as an immediate investigation priority
+# -----------------------------------------------------------------------------
+
+# SID 9000001
+# IE 1-9 on any platform
+# Internet Explorer is extinct in legitimate outbound traffic
+# Any UA containing MSIE followed by a single digit version is anomalous
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA CRITICAL - Internet Explorer user agent detected (extinct)";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/MSIE\s[1-9]\./i";
+    threshold:type limit, track by_src, count 1, seconds 300;
+    classtype:trojan-activity;
+    sid:9000001;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 100,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000002
+# Windows XP / 2000 / NT 4.0 kernel strings
+# Windows NT 5.x covers XP (5.1), Windows 2000 (5.0), Windows Server 2003 (5.2)
+# Windows NT 4.x covers NT 4.0
+# No legitimate modern software identifies itself with these OS versions
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA CRITICAL - Obsolete Windows kernel version in user agent (XP/2000/NT4)";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/Windows NT [45]\.[012]/i";
+    threshold:type limit, track by_src, count 1, seconds 300;
+    classtype:trojan-activity;
+    sid:9000002;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 100,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000003
+# PowerShell in user agent string
+# Legitimate applications do not identify as PowerShell in HTTP user agent
+# Commonly seen in script-based RATs and C2 frameworks using PowerShell HTTP
+# Also covers Invoke-WebRequest and similar PowerShell HTTP cmdlets
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA CRITICAL - PowerShell user agent detected on outbound HTTP";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/powershell/i";
+    threshold:type limit, track by_src, count 1, seconds 300;
+    classtype:trojan-activity;
+    sid:9000003;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 95,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+
+# -----------------------------------------------------------------------------
+# TIER 2 - HIGH (risk_score 80-90)
+# Obsolete OS versions and automation tooling user agents
+# Suspicious from endpoint hosts - may require context before escalation
+# -----------------------------------------------------------------------------
+
+# SID 9000004
+# Windows Vista / 7 / 8 / 8.1 kernel strings
+# Windows NT 6.0 = Vista
+# Windows NT 6.1 = Windows 7
+# Windows NT 6.2 = Windows 8
+# Windows NT 6.3 = Windows 8.1
+# All reached end of life - no legitimate modern software targets these
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA HIGH - Obsolete Windows kernel version in user agent (Vista/7/8/8.1)";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/Windows NT 6\.[0123]/i";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000004;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 90,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000005
+# Python requests library
+# Automated HTTP tooling - suspicious originating from endpoint hosts
+# Common in RATs, C2 frameworks, and credential harvesting tools
+# Suppress for known infrastructure hosts running Python-based monitoring
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA HIGH - Python-requests user agent detected";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/python-requests\/[\d\.]+/i";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000005;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 85,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000006
+# Go HTTP client
+# Automated tooling - suspicious from endpoint hosts
+# Common in Go-based RATs, reverse proxies, and C2 implants
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA HIGH - Go HTTP client user agent detected";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/Go-http-client\/[\d\.]+/i";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000006;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 80,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000007
+# libwww-perl
+# Legacy Perl HTTP automation library
+# Rarely seen in modern legitimate environments
+# Historically associated with automated scanning and exploitation tools
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA HIGH - libwww-perl user agent detected";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/libwww-perl\/[\d\.]+/i";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000007;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 80,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+
+# -----------------------------------------------------------------------------
+# TIER 3 - MEDIUM (risk_score 60-80)
+# Context-dependent tooling - requires analyst review
+# May have legitimate use cases in specific environments
+# Review suppression rules below before enabling in production
+# -----------------------------------------------------------------------------
+
+# SID 9000008
+# curl user agent
+# Legitimate from infrastructure hosts (OPNsense, ntopng)
+# Suspicious from endpoint workstations
+# Suppress for known infrastructure source IPs using suppression rules below
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA MEDIUM - curl user agent detected (suppress for known infrastructure IPs)";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/^curl\/[\d\.]+/i";
+    threshold:type limit, track by_src, count 5, seconds 300;
+    classtype:policy-violation;
+    sid:9000008;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 80,
+              note "Suppress SID for OPNsense and ntopng source IPs",
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000009
+# wget user agent
+# Rarely seen from endpoint hosts in normal operation
+# Legitimate on Linux servers performing package operations
+# Suppress for known Linux infrastructure hosts if required
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA MEDIUM - wget user agent detected";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/^Wget\/[\d\.]+/i";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000009;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 70,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000010
+# Ancient Mozilla 3.x / 4.x bare version string
+# Not produced by any legitimate modern browser or application
+# Real browsers include extensive platform and version detail after Mozilla/5.0
+# A bare Mozilla/3.0 or Mozilla/4.0 with no additional detail is always anomalous
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA MEDIUM - Ancient bare Mozilla version string detected (3.x or 4.x)";
+    flow:established,to_server;
+    http.user_agent;
+    pcre:"/^Mozilla\/[34]\.0\s*$/i";
+    threshold:type limit, track by_src, count 1, seconds 300;
+    classtype:policy-violation;
+    sid:9000010;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 75,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000011
+# Empty or missing HTTP user agent
+# All legitimate browsers send a user agent string
+# Empty UA is characteristic of automated tools and some RAT implementations
+# Also catches tools that explicitly set an empty user agent to avoid detection
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA MEDIUM - Empty or missing HTTP user agent on outbound request";
+    flow:established,to_server;
+    http.user_agent;
+    content:"";
+    depth:0;
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:policy-violation;
+    sid:9000011;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 65,
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+
+# -----------------------------------------------------------------------------
+# TIER 4 - BEHAVIORAL
+# C2 communication pattern detection
+# These rules detect malicious behavior independent of user agent or IOC
+# Durable across malware families and infrastructure rotation
+# Tune thresholds to your environment baseline before enabling
+# -----------------------------------------------------------------------------
+
+# SID 9000012
+# Regular interval beaconing to a single external destination
+# Detects high-frequency outbound HTTP to the same dest/port pair
+# Threshold: 10 connections to same src/dst pair within 10 minutes
+# Consistent with 60-second no-jitter C2 beacon cadence
+# Tune count and seconds values to match your environment noise floor
+# Suppress for known update destinations if false positive rate is high
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA BEHAVIORAL - High frequency outbound HTTP beaconing to single destination (possible C2)";
+    flow:established,to_server;
+    threshold:type both, track by_both, count 10, seconds 600;
+    classtype:trojan-activity;
+    sid:9000012;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              note "Tune count/seconds to environment baseline - suppress for Windows Update destinations",
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000013
+# Outbound HTTP POST with Base64-encoded request body
+# Covers JSON-over-HTTP C2 patterns using Base64 encoding
+# Legitimate endpoints rarely POST raw Base64 payloads to external destinations
+# The pcre requires minimum 100 characters to reduce false positives on
+# small Base64-encoded values in legitimate API calls
+# Tune the minimum length threshold {100,} as needed for your environment
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA BEHAVIORAL - Outbound HTTP POST with Base64-encoded body (possible C2 beacon or exfil)";
+    flow:established,to_server;
+    http.method;
+    content:"POST";
+    http.request_body;
+    pcre:"/^[A-Za-z0-9+\/]{100,}={0,2}$/";
+    threshold:type limit, track by_src, count 3, seconds 300;
+    classtype:trojan-activity;
+    sid:9000013;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 75,
+              note "Tune body length minimum in pcre to reduce noise from legitimate API calls",
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+# SID 9000014
+# Outbound HTTP where Host header contains a raw IP address
+# Detects direct-to-IP C2 communication that bypasses DNS resolution
+# Complements DNS-layer blocking (NextDNS) - catches actors using hardcoded IPs
+# Legitimate HTTP traffic uses hostnames in the Host header, not raw IPs
+# Internal RFC1918 ranges are excluded via $EXTERNAL_NET destination scope
+# Some software update mechanisms may use IP directly - suppress if needed
+alert http $HOME_NET any -> $EXTERNAL_NET any (
+    msg:"ANOMALOUS-UA BEHAVIORAL - Outbound HTTP to raw IP address in Host header (direct-to-IP C2)";
+    flow:established,to_server;
+    http.host;
+    pcre:"/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/";
+    threshold:type limit, track by_src, count 1, seconds 300;
+    classtype:trojan-activity;
+    sid:9000014;
+    rev:2;
+    metadata:mitre_tactic Command_and_Control,
+              mitre_technique T1071.001,
+              risk_score 85,
+              note "HTTP Host header containing raw IP rather than FQDN - suppress for known legitimate IP-direct destinations",
+              created_at 2026-04-06,
+              updated_at 2026-04-06;
+)
+
+
+# =============================================================================
+# SUPPRESSION RULES
+# Uncomment and adjust IP addresses to match your environment
+# These prevent false positives from known legitimate infrastructure
+# =============================================================================
+
+# Suppress curl alerts (SID 9000008) from OPNsense management IP
+# suppress gen_id 1, sig_id 9000008, track by_src, ip 192.168.1.1
+
+# Suppress curl alerts (SID 9000008) from ntopng host
+# suppress gen_id 1, sig_id 9000008, track by_src, ip 192.168.1.x
+
+# Suppress beaconing rule (SID 9000012) for Windows Update destination ranges
+# suppress gen_id 1, sig_id 9000012, track by_dst, ip <windows_update_cidr>
+
+# Suppress Base64 POST rule (SID 9000013) for known legitimate API endpoints
+# suppress gen_id 1, sig_id 9000013, track by_dst, ip <known_good_api_ip>
+
+# Suppress direct-to-IP rule (SID 9000014) for known legitimate IP-direct destinations
+# suppress gen_id 1, sig_id 9000014, track by_dst, ip <known_good_ip>
